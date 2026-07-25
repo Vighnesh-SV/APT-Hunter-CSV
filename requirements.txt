@@ -9,3 +9,5 @@ XlsxWriter
 flatten_json
 geoip2
 requests
+scikit-learn
+joblib

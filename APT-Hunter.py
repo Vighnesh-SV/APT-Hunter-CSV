@@ -42,6 +42,10 @@ processexec=False
 logons=False
 frequencyanalysis=False
 allreport=False
+# --- ML Suspicion Analyzer (optional, off by default) ---
+ml_enabled=False
+ml_threshold=0.70
+ml_model_path="lib/ml/models/rf_model.joblib"
 Security_path_list=[]
 system_path_list=[]
 scheduledtask_path_list=[]
@@ -715,6 +719,16 @@ def report():
     ExecutedProcess_Summary.to_excel(writer, sheet_name='Executed Process Summary', index=False)
     ExecutedPowershell_Summary.to_excel(writer, sheet_name='Executed Powershell Summary', index=False)
     User_SIDs.to_excel(writer, sheet_name='Collected User SIDs', index=False)
+    # --- Optional ML Suspicion Analyzer: adds the "Possible_APTs" sheet only. ---
+    # Fully guarded and isolated; existing sheets above are already written and
+    # are never modified. Disabled unless --ml is supplied.
+    if ml_enabled:
+        try:
+            import lib.ml.PossibleAPTReport as PossibleAPTReport
+            PossibleAPTReport.add_possible_apts_sheet(
+                writer, allresults, threshold=ml_threshold, model_path=ml_model_path)
+        except Exception as e:
+            print("ML Suspicion Analyzer skipped: " + str(e))
     writer.book.use_zip64()
     writer.close()
     print("Report saved as "+Report)
@@ -825,7 +839,7 @@ def clean_temp_dir():
 def main():
     tic = time.time()
     print(Banner)
-    global CPU_Core,timestart,timeend,Output,objectaccess,Path,processexec,logons,frequencyanalysis,Security_path,system_path,scheduledtask_path,defender_path,powershell_path,powershellop_path,terminal_path,winrm_path,sysmon_path,input_timezone,objectaccess,processexec,logons,frequencyanalysis,allreport
+    global CPU_Core,timestart,timeend,Output,objectaccess,Path,processexec,logons,frequencyanalysis,Security_path,system_path,scheduledtask_path,defender_path,powershell_path,powershellop_path,terminal_path,winrm_path,sysmon_path,input_timezone,objectaccess,processexec,logons,frequencyanalysis,allreport,ml_enabled,ml_threshold,ml_model_path
     parser = argparse.ArgumentParser()
     parser.add_argument("-p","--path", help="path to folder containing windows event logs , APT-Hunter will detect each log type automatically")
     parser.add_argument("-csv","--csv", help="analyze CSV-exported windows event logs (from Get-WinEvent/get-eventlog, e.g. via the bundled CSV collector) instead of EVTX",action='store_true')
@@ -847,6 +861,9 @@ def main():
     parser.add_argument("-rules","--rules", help="path to sigma rules in json format")
     #parser.add_argument("-evtfreq","--evtfreq", help="Produce event ID frequency analysis report",action='store_true')
     parser.add_argument("-cores","--cores", help="cpu cores to be used in multiprocessing , default is half the number of availble CPU cores")
+    parser.add_argument("-ml","--ml", help="enable the ML Suspicion Analyzer (adds a 'Possible_APTs' worksheet). Off by default.",action='store_true')
+    parser.add_argument("-mlthreshold","--mlthreshold", help="confidence threshold (0-1) for flagging an event as Possible APT (default 0.70)")
+    parser.add_argument("-mlmodel","--mlmodel", help="path to a trained RandomForest model (default lib/ml/models/rf_model.joblib); heuristic fallback is used if absent)")
 
     args = parser.parse_args()
     if args.out is not None:
@@ -865,6 +882,14 @@ def main():
         logons=args.logon
         #frequencyanalysis=args.evtfreq
         allreport=args.allreport
+        ml_enabled=args.ml
+        if args.mlthreshold is not None:
+            try:
+                ml_threshold=float(args.mlthreshold)
+            except ValueError:
+                print("Invalid --mlthreshold '%s'; using default 0.70" % args.mlthreshold)
+        if args.mlmodel is not None:
+            ml_model_path=args.mlmodel
         CPU_Core=0
         #print(f"all reports value : {allreport}\nlogons value {logons}")
         try:
