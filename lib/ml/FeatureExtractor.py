@@ -27,7 +27,9 @@ Public API
 import re
 import pandas as pd
 
-FEATURE_VERSION = "1.0"
+from lib.correlation.CorrelationEngine import correlate, CORRELATION_FEATURES
+
+FEATURE_VERSION = "2.0"   # v2: adds categorical event-ID buckets + correlation features
 
 # --- Reuse APT-Hunter's indicator vocabulary when available -----------------
 # Justified reuse: these lists ARE the engine's definition of "suspicious";
@@ -114,6 +116,30 @@ def _f_susp_ps_argument(row, text, ctx):    return int(any(a.strip().lower() in 
 def _f_is_failed_logon(row, text, ctx):     return int(str(_to_int(row.get('Event ID'))) in _FAILED_LOGON_IDS)
 def _f_is_process_create(row, text, ctx):   return int(str(_to_int(row.get('Event ID'))) in _PROCESS_CREATE_IDS)
 def _f_is_network(row, text, ctx):          return int(str(_to_int(row.get('Event ID'))) in _NETWORK_IDS)
+
+# Categorical event-ID buckets (booleans). Using indicator columns instead of a
+# raw ordinal event_id is more meaningful for the classifier (event IDs are
+# categorical, not numeric magnitudes).
+_EVENTID_CATEGORIES = {
+    "eid_process_create_4688": {"4688"},
+    "eid_sysmon_process_1": {"1"},
+    "eid_sysmon_network_3": {"3"},
+    "eid_ps_scriptblock_4104": {"4104"},
+    "eid_ps_module_4103": {"4103"},
+    "eid_service_install_7045": {"7045"},
+    "eid_logon_success_4624": {"4624"},
+    "eid_logon_failed_4625": {"4625"},
+    "eid_log_cleared_1102": {"1102", "517"},
+    "eid_user_created_4720": {"4720"},
+    "eid_scheduled_task_4698": {"4698", "4702"},
+    "eid_registry_sysmon_13": {"12", "13", "14"},
+}
+
+
+def _make_eid_category(id_set):
+    def _fn(row, text, ctx):
+        return int(str(_to_int(row.get('Event ID'))) in id_set)
+    return _fn
 # Host-level aggregate counts (computed once in ctx, keyed by Computer Name)
 def _f_failed_login_count(row, text, ctx):  return ctx['failed'].get(row.get('Computer Name', ''), 0)
 def _f_process_create_count(row, text, ctx):return ctx['proc'].get(row.get('Computer Name', ''), 0)
@@ -144,7 +170,14 @@ FEATURE_REGISTRY = [
     ("network_connection_count", _f_network_count),
 ]
 
-FEATURE_NAMES = [name for name, _ in FEATURE_REGISTRY]
+# Append categorical event-ID indicator features to the registry.
+for _cat_name, _cat_ids in _EVENTID_CATEGORIES.items():
+    FEATURE_REGISTRY.append((_cat_name, _make_eid_category(_cat_ids)))
+
+# Canonical feature vector = per-event registry features + correlation features.
+# Correlation features are appended by extract() after the per-row loop.
+BASE_FEATURE_NAMES = [name for name, _ in FEATURE_REGISTRY]
+FEATURE_NAMES = BASE_FEATURE_NAMES + list(CORRELATION_FEATURES)
 
 # Human-readable reasons for the boolean indicator features (used in reports).
 FEATURE_REASONS = {
@@ -160,6 +193,12 @@ FEATURE_REASONS = {
     "suspicious_ps_argument": "suspicious PowerShell argument",
     "is_powershell": "PowerShell activity",
     "domain_threat": "matched a Threat-domain rule",
+    # correlation signals
+    "corr_powershell_service": "PowerShell followed by service installation",
+    "corr_ps_registry_defender": "PowerShell -> registry change -> Defender tampering",
+    "corr_office_powershell": "Office application spawning PowerShell",
+    "corr_failed_then_success": "burst of failed logins followed by success",
+    "corr_suspicious_chain": "chained suspicious process execution",
 }
 
 
@@ -219,6 +258,14 @@ def extract(events_df):
             'severity': row.get('Severity', ''),
         })
 
-    features_df = pd.DataFrame(feat_rows, columns=FEATURE_NAMES).fillna(0)
+    base_df = pd.DataFrame(feat_rows, columns=BASE_FEATURE_NAMES).fillna(0)
     meta_df = pd.DataFrame(meta_rows)
+
+    # Temporal correlation features (lightweight, host/time based).
+    corr_df, corr_meta = correlate(df)
+    corr_df = corr_df.reset_index(drop=True)
+    meta_df['correlated_events'] = corr_meta['correlated_events'].values
+
+    features_df = pd.concat([base_df.reset_index(drop=True), corr_df], axis=1)
+    features_df = features_df.reindex(columns=FEATURE_NAMES, fill_value=0).fillna(0)
     return features_df, meta_df

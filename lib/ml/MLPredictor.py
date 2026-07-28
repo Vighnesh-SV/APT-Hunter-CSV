@@ -18,26 +18,12 @@ unchanged: they only read fields, never modify this module.
 
 from dataclasses import dataclass, field, asdict
 
+from lib import mlconfig as config
 from lib.ml.FeatureExtractor import FEATURE_NAMES, FEATURE_REASONS
 
-# Heuristic weights (only used when no trained model exists). Values are small
-# so a weighted sum of fired indicators maps cleanly into [0, 1] after squashing.
-_HEURISTIC_WEIGHTS = {
-    "has_encodedcommand": 3.0,
-    "suspicious_ps_command": 2.5,
-    "suspicious_executable": 3.0,
-    "office_spawns_powershell": 3.0,
-    "defender_change": 2.5,
-    "suspicious_ps_argument": 2.0,
-    "parent_process_suspicious": 2.0,
-    "service_installation": 1.5,
-    "registry_modification": 1.0,
-    "script_execution": 1.0,
-    "is_powershell": 0.5,
-    "domain_threat": 1.5,
-    "severity_rank": 0.6,   # multiplied by rank 0..4
-}
-_HEURISTIC_NORM = 12.0      # divisor that maps a strong event near ~1.0
+# Heuristic weights come from lib/config (no hardcoded constants).
+_HEURISTIC_WEIGHTS = config.HEURISTIC_WEIGHTS
+_HEURISTIC_NORM = config.HEURISTIC_NORM
 
 
 @dataclass
@@ -56,17 +42,37 @@ class PredictionResult:
     matched_rule: str = ""
     severity: str = ""
     scorer: str = "heuristic"          # "model" or "heuristic"
-    # --- reserved for future modules (left empty in Phase 1) ---
-    mitre_techniques: str = ""
-    mitigation: str = ""
-    risk_score: str = ""
+    correlation_score: float = 0.0     # 0..1 from CorrelationEngine
+    correlated_events: str = ""         # human-readable correlated sequence(s)
+    # --- populated by later pipeline stages (MITRE / mitigation / risk) ---
+    issue: str = ""                    # short "Issue Detected" label
+    why_apt: str = ""                  # why the activity resembles an APT
+    mitre_tactic: str = ""
+    mitre_technique: str = ""          # "Txxxx - Name"
+    mitre_techniques: str = ""         # all technique IDs (comma sep)
+    risk_score: float = 0.0            # 0..100
+    risk_band: str = ""                # Critical/High/Medium/Low
+    suggested_investigation: str = ""
+    suggested_mitigation: str = ""     # manual recommendation only
+    mitigation: str = ""               # alias kept for backward-compat
+    notes: str = ""
     features: dict = field(default_factory=dict)
 
     def to_dict(self):
         return asdict(self)
 
 
-# --- model loading ----------------------------------------------------------
+# --- model persistence ------------------------------------------------------
+def save_model(model, feature_names, model_path, feature_version="2.0"):
+    """Persist a trained model bundle (model + feature list + version)."""
+    import os
+    import joblib
+    os.makedirs(os.path.dirname(model_path) or ".", exist_ok=True)
+    joblib.dump({"model": model, "feature_names": feature_names,
+                 "feature_version": feature_version}, model_path)
+    return model_path
+
+
 def load_model(model_path):
     """Return (model, feature_names) or None if unavailable.
 
@@ -171,6 +177,8 @@ def _make_result(feat_row, meta_row, score, threshold, scorer, importances):
         matched_rule=str(meta_row.get('matched_rule', '')),
         severity=str(meta_row.get('severity', '')),
         scorer=scorer,
+        correlation_score=float(feat_row.get('correlation_score', 0.0) or 0.0),
+        correlated_events=str(meta_row.get('correlated_events', '')),
         features={k: (int(v) if float(v).is_integer() else float(v))
                   for k, v in feat_row.items()},
     )

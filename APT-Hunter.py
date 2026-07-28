@@ -46,6 +46,12 @@ allreport=False
 ml_enabled=False
 ml_threshold=0.70
 ml_model_path="lib/ml/models/rf_model.joblib"
+# internal-event DataFrames from public datasets recognized by DatasetLoader
+dataset_event_frames=[]
+# raw data rows parsed from recognized inputs (logs + datasets) - for ML SUMMARY
+ml_events_parsed=0
+# temp working dir for dataset->rule-engine converted CSVs (cleaned at the end)
+dataset_work_dir=None
 Security_path_list=[]
 system_path_list=[]
 scheduledtask_path_list=[]
@@ -427,6 +433,15 @@ def csv_auto_detect(path):
         ("winrm", winrm_path_list),
         ("sysmon", sysmon_path_list),
     ]
+    # log-type key -> its path list (for routing converted dataset files)
+    logtype_lists = {
+        "security": Security_path_list, "system": system_path_list,
+        "sysmon": sysmon_path_list, "powershell": powershell_path_list,
+        "powershell_operational": powershellop_path_list,
+        "scheduledtask": scheduledtask_path_list, "defender": defender_path_list,
+        "winrm": winrm_path_list, "terminal": terminal_path_list,
+    }
+    global dataset_event_frames, ml_events_parsed, dataset_work_dir
     for file in files:
         base = os.path.basename(file).lower()
         print("Analyzing " + file)
@@ -435,10 +450,72 @@ def csv_auto_detect(path):
             if key in base:
                 target_list.append(file)
                 matched = True
+                ml_events_parsed += _count_csv_rows(file)
                 break
-        if not matched:
-            print("Skipping unrecognized CSV log file: " + file)
+        if matched:
+            continue
+        # Unknown filename: before skipping, ask DatasetLoader whether this is a
+        # supported event dataset (e.g. the Windows-APT 2025 Wazuh export).
+        try:
+            import lib.datasets as datasets
+            info = datasets.detect_dataset(file)
+        except Exception as e:
+            info = {"recognized": False, "reason": "detection error: %s" % e,
+                    "encoding": "?", "delimiter": "?", "n_columns": 0,
+                    "columns_sample": [], "dataset_type": ""}
+        _print_dataset_detection(file, info)
+        if not info.get("recognized"):
+            print("Skipping unrecognized CSV file (not a known log type or dataset): " + file)
+            continue
+        # Recognized dataset: convert it into per-channel native CSVs and route
+        # them THROUGH the real rule engine (no bypass).
+        try:
+            if dataset_work_dir is None:
+                import tempfile
+                dataset_work_dir = tempfile.mkdtemp(prefix="apthunter_ds_")
+            mapping, stats = datasets.to_rule_engine_csvs(file, dataset_work_dir)
+            ml_events_parsed += stats["rows_read"]
+            routed = 0
+            for logtype, out_path in mapping.items():
+                if logtype in logtype_lists:
+                    logtype_lists[logtype].append(out_path)
+                    routed += stats["per_channel"].get(logtype, 0)
+            print("Dataset converted for rule engine: %d rows read, %d routed "
+                  "to %d channel(s) %s"
+                  % (stats["rows_read"], routed, len(mapping), list(mapping.keys())))
+        except Exception as e:
+            print("DatasetLoader failed to convert %s: %s" % (file, e))
+            logging.error(traceback.format_exc())
     csvdetect_auto()
+
+
+def _print_dataset_detection(file, info):
+    """Task 5 diagnostics: make dataset recognition transparent."""
+    import os
+    print("\n==========================")
+    print("DATASET DETECTION")
+    print("==========================")
+    print("File            : %s" % os.path.basename(file))
+    print("Encoding        : %s" % info.get("encoding", "?"))
+    print("Delimiter       : %r" % info.get("delimiter", "?"))
+    print("Columns Detected: %d (e.g. %s)"
+          % (info.get("n_columns", 0), ", ".join(info.get("columns_sample", [])[:5])))
+    print("Dataset Recognized: %s" % ("YES" if info.get("recognized") else "NO"))
+    print("Dataset Type    : %s" % (info.get("dataset_type") or "-"))
+    print("Reason          : %s" % info.get("reason", ""))
+    print("==========================\n")
+
+
+def _count_csv_rows(path):
+    """Best-effort count of CSV *records* (excluding header). Uses csv.reader so
+    multi-line quoted fields (common in event Details) are counted as one row."""
+    import csv as _csv
+    try:
+        with open(path, "r", errors="ignore", newline="") as fh:
+            n = sum(1 for _ in _csv.reader(fh))
+        return max(0, n - 1)
+    except Exception:
+        return 0
 
 def csvdetect_auto():
     """Run CSV detections using the same one-process-per-log-type model as the
@@ -725,8 +802,20 @@ def report():
     if ml_enabled:
         try:
             import lib.ml.PossibleAPTReport as PossibleAPTReport
+            # Feed rule-engine detections PLUS any recognized public-dataset
+            # events through the ML pipeline. Existing worksheets are unchanged;
+            # dataset events surface only in Possible_APTs.
+            rule_detection_count = 0 if allresults is None else len(allresults)
+            dataset_event_count = sum(len(f) for f in dataset_event_frames)
+            ml_input = allresults
+            if dataset_event_frames:
+                ml_input = pd.concat([allresults] + dataset_event_frames,
+                                     ignore_index=True, sort=False)
             PossibleAPTReport.add_possible_apts_sheet(
-                writer, allresults, threshold=ml_threshold, model_path=ml_model_path)
+                writer, ml_input, threshold=ml_threshold, model_path=ml_model_path,
+                events_parsed=ml_events_parsed,
+                rule_detections=rule_detection_count,
+                dataset_events=dataset_event_count)
         except Exception as e:
             print("ML Suspicion Analyzer skipped: " + str(e))
     writer.book.use_zip64()
@@ -826,15 +915,45 @@ def create_out_dir(output):
 
     return output+"/"+output
 
+def _force_rmtree(path):
+    """Delete a directory tree robustly. Read-only files (WinError 5 /
+    PermissionError) are chmod'd and retried; any remaining failure is turned
+    into a warning so cleanup never crashes the application."""
+    import shutil, stat, gc
+    if not path or not os.path.exists(path):
+        return
+    gc.collect()  # encourage any lingering file handles to be released
+
+    def _onerror(func, p, exc_info):
+        try:
+            # ADD write permission while preserving read/execute (do NOT reset the
+            # mode to write-only, which would make a directory inaccessible).
+            mode = os.stat(p).st_mode
+            os.chmod(p, mode | stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
+            func(p)
+        except Exception as e:
+            print("Warning: could not remove '%s' during cleanup: %s" % (p, e))
+
+    try:
+        shutil.rmtree(path, onerror=_onerror)
+    except Exception as e:
+        print("Warning: cleanup of '%s' did not fully complete: %s" % (path, e))
+
+
 def clean_temp_dir():
-    global temp_dir
-    if os.path.exists(temp_dir):
-        for root, dirs, files in os.walk(temp_dir, topdown=False):
-            for name in files:
-                os.remove(os.path.join(root, name))
-            for name in dirs:
-                os.rmdir(os.path.join(root, name))
-        os.rmdir(temp_dir)
+    """Remove the temp and dataset working directories. Cleanup failures are
+    logged as warnings and never raise (Task 6)."""
+    global temp_dir, dataset_work_dir
+    try:
+        _force_rmtree(temp_dir)
+    except Exception as e:
+        print("Warning: temp cleanup failed: %s" % e)
+    try:
+        if dataset_work_dir:
+            _force_rmtree(dataset_work_dir)
+            dataset_work_dir = None
+    except Exception as e:
+        print("Warning: dataset workdir cleanup failed: %s" % e)
 
 def main():
     tic = time.time()
