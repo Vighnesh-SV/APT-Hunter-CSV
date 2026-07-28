@@ -6,26 +6,31 @@
 
 </p>
 
-# Enhanced APT-Hunter (B.Tech Research Project)
+# Enhanced APT-Hunter (Research Project)
 
-This repository extends the original APT-Hunter with:
+This repository is a modified version of the original APT-Hunter project.
+
+## Enhancements
+
+This research version adds:
 
 - Windows-APT 2025 dataset support
 - DatasetLoader for Wazuh/Elasticsearch exports
-- Random Forest–based ML scoring
-- Event correlation
+- Random Forest-based ML prediction
+- Event correlation engine
 - MITRE ATT&CK mapping
-- Decision Support with manual mitigation recommendations
+- Decision Support
+- Manual mitigation recommendations
 - Possible_APTs reporting
-- Robust handling of large Windows-APT datasets
+- Robust processing of the complete Windows-APT 2025 dataset
 
-The original project and documentation are preserved below.
+## Original Project
 
-See:
+This work is based on the original APT-Hunter project.
 
-- README_ML.md
-- REAL_DATASET_VALIDATION.md
-- ROBUSTNESS_VALIDATION.md
+The original license (GPL-3.0) is preserved.
+
+The original README is retained below.
 
 # APT-Hunter
 
