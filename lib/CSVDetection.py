@@ -17,7 +17,12 @@ _DATETIME_FORMATS = (
     "%Y-%m-%d %I:%M:%S.%f %Z",   # WinRM XML timestamp with fractional seconds + tz
     "%Y-%m-%dT%H:%M:%S",         # ISO 8601 (no offset)
     "%Y-%m-%d %H:%M:%S",         # ISO-like, space separated, 24-hour
+    "%b %d, %Y @ %H:%M:%S.%f",   # Kibana display format (e.g. "Dec 1, 2024 @ 06:24:24.979")
 )
+
+# Fallback used only when a timestamp is missing or in an unrecognised format,
+# so an incomplete/variant date never crashes a worker.
+_DATETIME_FALLBACK = datetime(1970, 1, 1)
 
 
 def parse_datetime(value):
@@ -25,19 +30,27 @@ def parse_datetime(value):
     independent of the exporting machine's locale.
 
     Tries each format in ``_DATETIME_FORMATS`` in order, then falls back to
-    dateutil for anything else (e.g. ISO 8601 with timezone offsets). This is
-    a drop-in replacement for the previous hardcoded
-    ``datetime.strptime(x, '%m/%d/%Y %I:%M:%S %p')`` calls and returns the
-    same datetime type callers already expect (.isoformat(), timestamp(), ...).
+    dateutil for anything else (e.g. ISO 8601 with timezone offsets). If the
+    value is empty or completely unparseable (some Windows-APT events carry no
+    usable timestamp, or a Kibana-style '@' separator), it returns a fixed
+    fallback datetime instead of raising, so a single bad timestamp never kills
+    the worker. Always returns a datetime the callers expect (.isoformat(),
+    timestamp(), ...).
     """
     value = str(value).strip()
+    if not value:
+        return _DATETIME_FALLBACK
     for fmt in _DATETIME_FORMATS:
         try:
             return datetime.strptime(value, fmt)
         except (ValueError, TypeError):
             continue
-    # Locale-independent last resort (day-first tolerant).
-    return _dateutil_parser.parse(value)
+    # Locale-independent last resort (day-first tolerant). Normalise a Kibana
+    # '@' separator ("Dec 1, 2024 @ 06:24:24.979") which dateutil cannot parse.
+    try:
+        return _dateutil_parser.parse(value.replace(" @ ", " "))
+    except (ValueError, OverflowError, TypeError):
+        return _DATETIME_FALLBACK
 
 
 # --- Tolerant Security CSV schema handling (H3) -----------------------------
@@ -121,148 +134,207 @@ Windows_Defender_events=[{'Date and Time':[],'timestamp':[],'Detection Rule':[],
 Timesketch_events=[{'message':[],'timestamp':[],'datetime':[],'timestamp_desc':[],'Event Description':[],'Severity':[],'Detection Domain':[],'Event ID':[],'Original Event Log':[]}]
 
 #=======================
+# Robustness shim: make regex extraction tolerant of missing Windows-event
+# fields. Some legitimate events do not contain every field a rule inspects, so
+# `SomeRegex.findall(text)` returns [] and the original `[0]` indexing raised
+# IndexError, killing the worker. With the shim below, an out-of-range access on
+# a regex result yields an empty, index-safe value instead of raising, so a rule
+# that references a missing field simply does not match (it skips itself) while
+# every other rule on the same event, the rest of the file, and the rest of the
+# dataset continue. When the field IS present, behaviour is byte-for-byte
+# identical to the original list. Only index-out-of-range on regex results is
+# handled; all other exceptions propagate unchanged (nothing is suppressed).
+_real_compile = re.compile
+
+
+class _SafeStr(str):
+    """Empty string that is itself index-safe (supports X[0][1] on missing
+    tuple-group matches). Returns an empty _SafeStr for out-of-range indices."""
+    def __getitem__(self, item):
+        try:
+            return str.__getitem__(self, item)
+        except (IndexError, TypeError):
+            return _SafeStr("")
+
+
+class SafeList(list):
+    """List of regex matches. Out-of-range INTEGER indexing returns an empty,
+    index-safe value instead of raising IndexError. Present elements are
+    returned unchanged, so detection logic is preserved exactly when the field
+    exists."""
+    def __getitem__(self, item):
+        try:
+            return list.__getitem__(self, item)
+        except IndexError:
+            if isinstance(item, int):
+                return _SafeStr("")
+            raise
+
+
+class _SafePattern:
+    """Wraps a compiled regex so .findall() returns a SafeList. Every other
+    method (match, search, sub, finditer, ...) delegates to the real pattern
+    unchanged, preserving all other behaviour and exceptions."""
+    __slots__ = ("_p",)
+
+    def __init__(self, pattern):
+        self._p = pattern
+
+    def findall(self, *args, **kwargs):
+        return SafeList(self._p.findall(*args, **kwargs))
+
+    def __getattr__(self, name):
+        return getattr(self._p, name)
+
+
+def _safe_compile(pattern, flags=0):
+    """Drop-in replacement for re.compile that returns a field-tolerant pattern."""
+    return _SafePattern(_real_compile(pattern, flags))
+
+
+#=======================
 #Regex for security logs
-Logon_Type_rex = re.compile('Logon Type:\t{1,15}(\d{1,4})', re.IGNORECASE)
+Logon_Type_rex = _safe_compile('Logon Type:\t{1,15}(\d{1,4})', re.IGNORECASE)
 
-#Account_Name_rex = re.compile('Account Name:\t{1,15}(.*)', re.IGNORECASE)
-Account_Name_rex = re.compile('Account Name:(.*)', re.IGNORECASE)
+#Account_Name_rex = _safe_compile('Account Name:\t{1,15}(.*)', re.IGNORECASE)
+Account_Name_rex = _safe_compile('Account Name:(.*)', re.IGNORECASE)
 
-Security_ID_rex = re.compile('Security ID:\t{1,15}(.*)', re.IGNORECASE)
+Security_ID_rex = _safe_compile('Security ID:\t{1,15}(.*)', re.IGNORECASE)
 
-Account_Domain_rex = re.compile('Account Domain:\t{1,15}(.*)', re.IGNORECASE)
+Account_Domain_rex = _safe_compile('Account Domain:\t{1,15}(.*)', re.IGNORECASE)
 
-Workstation_Name_rex = re.compile('Workstation Name:\t{1,15}(.*)', re.IGNORECASE)
+Workstation_Name_rex = _safe_compile('Workstation Name:\t{1,15}(.*)', re.IGNORECASE)
 
-Source_Network_Address_rex = re.compile('Source Network Address:\t{1,15}(.*)', re.IGNORECASE)
+Source_Network_Address_rex = _safe_compile('Source Network Address:\t{1,15}(.*)', re.IGNORECASE)
 
-Logon_Process_rex = re.compile('Logon Process:\t{1,15}(.*)', re.IGNORECASE)
+Logon_Process_rex = _safe_compile('Logon Process:\t{1,15}(.*)', re.IGNORECASE)
 
-Key_Length_rex = re.compile('Key Length:\t{1,15}(\d{1,4})', re.IGNORECASE)
+Key_Length_rex = _safe_compile('Key Length:\t{1,15}(\d{1,4})', re.IGNORECASE)
 
-Process_Command_Line_rex=re.compile('Process Command Line:\t{1,15}(.*)', re.IGNORECASE)
+Process_Command_Line_rex=_safe_compile('Process Command Line:\t{1,15}(.*)', re.IGNORECASE)
 
-Group_Name_rex=re.compile('Group Name:\t{1,15}(.*)', re.IGNORECASE)
+Group_Name_rex=_safe_compile('Group Name:\t{1,15}(.*)', re.IGNORECASE)
 
-Task_Name_rex=re.compile('Task Name: \t{1,10}(.*)', re.IGNORECASE)
+Task_Name_rex=_safe_compile('Task Name: \t{1,10}(.*)', re.IGNORECASE)
 
-Task_Command_rex=re.compile('<Command>(.*)</Command>', re.IGNORECASE)
+Task_Command_rex=_safe_compile('<Command>(.*)</Command>', re.IGNORECASE)
 
-Task_args_rex=re.compile('<Arguments>(.*)</Arguments>', re.IGNORECASE)
+Task_args_rex=_safe_compile('<Arguments>(.*)</Arguments>', re.IGNORECASE)
 
-Process_Name_sec_rex = re.compile('Process Name:\t{1,15}(.*)', re.IGNORECASE)
+Process_Name_sec_rex = _safe_compile('Process Name:\t{1,15}(.*)', re.IGNORECASE)
 
-Category_sec_rex= re.compile('Category:\t{1,15}(.*)', re.IGNORECASE)
+Category_sec_rex= _safe_compile('Category:\t{1,15}(.*)', re.IGNORECASE)
 
-Subcategory_rex= re.compile('Subcategory:\t{1,15}(.*)', re.IGNORECASE)
+Subcategory_rex= _safe_compile('Subcategory:\t{1,15}(.*)', re.IGNORECASE)
 
-Changes_rex= re.compile('Changes:\t{1,15}(.*)', re.IGNORECASE)
+Changes_rex= _safe_compile('Changes:\t{1,15}(.*)', re.IGNORECASE)
 
 
 #=======================
 #Regex for windows defender logs
 
-Name_rex = re.compile('\t{1,15}Name: (.*)', re.IGNORECASE)
+Name_rex = _safe_compile('\t{1,15}Name: (.*)', re.IGNORECASE)
 
-Severity_rex = re.compile('\t{1,15}Severity: (.*)', re.IGNORECASE)
+Severity_rex = _safe_compile('\t{1,15}Severity: (.*)', re.IGNORECASE)
 
-Category_rex = re.compile('\t{1,15}Category: (.*)', re.IGNORECASE)
+Category_rex = _safe_compile('\t{1,15}Category: (.*)', re.IGNORECASE)
 
-Path_rex = re.compile('\t{1,15}Path: (.*)', re.IGNORECASE)
+Path_rex = _safe_compile('\t{1,15}Path: (.*)', re.IGNORECASE)
 
-Defender_User_rex = re.compile('\t{1,15}User: (.*)', re.IGNORECASE)
+Defender_User_rex = _safe_compile('\t{1,15}User: (.*)', re.IGNORECASE)
 
-Process_Name_rex = re.compile('\t{1,15}Process Name: (.*)', re.IGNORECASE)
+Process_Name_rex = _safe_compile('\t{1,15}Process Name: (.*)', re.IGNORECASE)
 
-Action_rex = re.compile('\t{1,15}Action: (.*)', re.IGNORECASE)
+Action_rex = _safe_compile('\t{1,15}Action: (.*)', re.IGNORECASE)
 
 #=======================
 #Regex for system logs
 
-Service_Name_rex = re.compile('Service Name: (.*)', re.IGNORECASE)
-Service_File_Name_rex = re.compile('Service File Name: (.*)', re.IGNORECASE)
-Service_Type_rex = re.compile('Service Type: (.*)', re.IGNORECASE)
-Service_Account_rex = re.compile('Service Account: (.*)', re.IGNORECASE)
-Service_and_state_rex = re.compile('The (.*) service entered the (.*) state\.', re.IGNORECASE)
-StartType_rex = re.compile('The start type of the (.*) service was changed', re.IGNORECASE)
-Service_Start_Type_rex = re.compile('Service Start Type: (.*)', re.IGNORECASE)
+Service_Name_rex = _safe_compile('Service Name: (.*)', re.IGNORECASE)
+Service_File_Name_rex = _safe_compile('Service File Name: (.*)', re.IGNORECASE)
+Service_Type_rex = _safe_compile('Service Type: (.*)', re.IGNORECASE)
+Service_Account_rex = _safe_compile('Service Account: (.*)', re.IGNORECASE)
+Service_and_state_rex = _safe_compile('The (.*) service entered the (.*) state\.', re.IGNORECASE)
+StartType_rex = _safe_compile('The start type of the (.*) service was changed', re.IGNORECASE)
+Service_Start_Type_rex = _safe_compile('Service Start Type: (.*)', re.IGNORECASE)
 
 
 #=======================
 #Regex for task scheduler logs
-task_register_rex = re.compile('User \"(.*)\"  registered Task Scheduler task \"(.*)\"', re.IGNORECASE)
-task_update_rex = re.compile('User \"(.*)\"  updated Task Scheduler task \"(.*)\"', re.IGNORECASE)
-task_delete_rex = re.compile('User \"(.*)\"  deleted Task Scheduler task \"(.*)\"', re.IGNORECASE)
+task_register_rex = _safe_compile('User \"(.*)\"  registered Task Scheduler task \"(.*)\"', re.IGNORECASE)
+task_update_rex = _safe_compile('User \"(.*)\"  updated Task Scheduler task \"(.*)\"', re.IGNORECASE)
+task_delete_rex = _safe_compile('User \"(.*)\"  deleted Task Scheduler task \"(.*)\"', re.IGNORECASE)
 
 
 #======================
 #Regex for powershell operational logs
-Host_Application_rex = re.compile('Host Application = (.*)')
-Command_Name_rex = re.compile('Command Name = (.*)')
-Command_Type_rex = re.compile('Command Type = (.*)')
-Engine_Version_rex = re.compile('Engine Version = (.*)')
-User_rex = re.compile('User = (.*)')
-Error_Message_rex = re.compile('Error Message = (.*)')
+Host_Application_rex = _safe_compile('Host Application = (.*)')
+Command_Name_rex = _safe_compile('Command Name = (.*)')
+Command_Type_rex = _safe_compile('Command Type = (.*)')
+Engine_Version_rex = _safe_compile('Engine Version = (.*)')
+User_rex = _safe_compile('User = (.*)')
+Error_Message_rex = _safe_compile('Error Message = (.*)')
 
 #======================
 #Regex for powershell logs
-HostApplication_rex = re.compile('HostApplication=(.*)')
-CommandLine_rex = re.compile('CommandLine=(.*)')
-ScriptName_rex = re.compile('ScriptName=(.*)')
-EngineVersion_rex = re.compile('EngineVersion=(.*)')
-UserId_rex = re.compile('UserId=(.*)')
-ErrorMessage_rex = re.compile('ErrorMessage=(.*)')
+HostApplication_rex = _safe_compile('HostApplication=(.*)')
+CommandLine_rex = _safe_compile('CommandLine=(.*)')
+ScriptName_rex = _safe_compile('ScriptName=(.*)')
+EngineVersion_rex = _safe_compile('EngineVersion=(.*)')
+UserId_rex = _safe_compile('UserId=(.*)')
+ErrorMessage_rex = _safe_compile('ErrorMessage=(.*)')
 #======================
 #TerminalServices Local Session Manager Logs
-#Source_Network_Address_Terminal_rex= re.compile('Source Network Address: (.*)')
-Source_Network_Address_Terminal_rex= re.compile('Source Network Address: ((\d{1,3}\.){3}\d{1,3})')
-User_Terminal_rex=re.compile('User: (.*)')
-Session_ID_rex=re.compile('Session ID: (.*)')
+#Source_Network_Address_Terminal_rex= _safe_compile('Source Network Address: (.*)')
+Source_Network_Address_Terminal_rex= _safe_compile('Source Network Address: ((\d{1,3}\.){3}\d{1,3})')
+User_Terminal_rex=_safe_compile('User: (.*)')
+Session_ID_rex=_safe_compile('Session ID: (.*)')
 #======================
 #Microsoft-Windows-WinRM logs
-Connection_rex=re.compile("""The connection string is: (.*)""")
-#User_ID_rex=re.compile("""<Security UserID=\'(?<UserID>.*)\'\/><\/System>""")
-#src_device_rex=re.compile("""<Computer>(?<src>.*)<\/Computer>""")
+Connection_rex=_safe_compile("""The connection string is: (.*)""")
+#User_ID_rex=_safe_compile("""<Security UserID=\'(?<UserID>.*)\'\/><\/System>""")
+#src_device_rex=_safe_compile("""<Computer>(?<src>.*)<\/Computer>""")
 #======================
 #Sysmon Logs
-Sysmon_CommandLine_rex=re.compile("CommandLine: (.*)")
-Sysmon_ProcessGuid_rex=re.compile("ProcessGuid: (.*)")
-Sysmon_ProcessId_rex=re.compile("ProcessId: (.*)")
-Sysmon_Image_rex=re.compile("Image: (.*)")
-Sysmon_FileVersion_rex=re.compile("FileVersion: (.*)")
-Sysmon_Company_rex=re.compile("Company: (.*)")
-Sysmon_Product_rex=re.compile("Product: (.*)")
-Sysmon_Description_rex=re.compile("Description: (.*)")
-Sysmon_User_rex=re.compile("User: (.*)")
-Sysmon_LogonGuid_rex=re.compile("LogonGuid: (.*)")
-Sysmon_TerminalSessionId_rex=re.compile("TerminalSessionId: (.*)")
-Sysmon_Hashes_MD5_rex=re.compile("MD5=(.*),")
-Sysmon_Hashes_SHA256_rex=re.compile("SHA256=(.*)")
-Sysmon_ParentProcessGuid_rex=re.compile("ParentProcessGuid: (.*)")
-Sysmon_ParentProcessId_rex=re.compile("ParentProcessId: (.*)")
-Sysmon_ParentImage_rex=re.compile("ParentImage: (.*)")
-Sysmon_ParentCommandLine_rex=re.compile("ParentCommandLine: (.*)")
-Sysmon_CurrentDirectory_rex=re.compile("CurrentDirectory: (.*)")
-Sysmon_OriginalFileName_rex=re.compile("OriginalFileName: (.*)")
-Sysmon_TargetObject_rex=re.compile("TargetObject: (.*)")
+Sysmon_CommandLine_rex=_safe_compile("CommandLine: (.*)")
+Sysmon_ProcessGuid_rex=_safe_compile("ProcessGuid: (.*)")
+Sysmon_ProcessId_rex=_safe_compile("ProcessId: (.*)")
+Sysmon_Image_rex=_safe_compile("Image: (.*)")
+Sysmon_FileVersion_rex=_safe_compile("FileVersion: (.*)")
+Sysmon_Company_rex=_safe_compile("Company: (.*)")
+Sysmon_Product_rex=_safe_compile("Product: (.*)")
+Sysmon_Description_rex=_safe_compile("Description: (.*)")
+Sysmon_User_rex=_safe_compile("User: (.*)")
+Sysmon_LogonGuid_rex=_safe_compile("LogonGuid: (.*)")
+Sysmon_TerminalSessionId_rex=_safe_compile("TerminalSessionId: (.*)")
+Sysmon_Hashes_MD5_rex=_safe_compile("MD5=(.*),")
+Sysmon_Hashes_SHA256_rex=_safe_compile("SHA256=(.*)")
+Sysmon_ParentProcessGuid_rex=_safe_compile("ParentProcessGuid: (.*)")
+Sysmon_ParentProcessId_rex=_safe_compile("ParentProcessId: (.*)")
+Sysmon_ParentImage_rex=_safe_compile("ParentImage: (.*)")
+Sysmon_ParentCommandLine_rex=_safe_compile("ParentCommandLine: (.*)")
+Sysmon_CurrentDirectory_rex=_safe_compile("CurrentDirectory: (.*)")
+Sysmon_OriginalFileName_rex=_safe_compile("OriginalFileName: (.*)")
+Sysmon_TargetObject_rex=_safe_compile("TargetObject: (.*)")
 #########
 #Sysmon  event ID 3
-Sysmon_Protocol_rex=re.compile("Protocol: (.*)")
-Sysmon_SourceIp_rex=re.compile("SourceIp: (.*)")
-Sysmon_SourceHostname_rex=re.compile("SourceHostname: (.*)")
-Sysmon_SourcePort_rex=re.compile("SourcePort: (.*)")
-Sysmon_DestinationIp_rex=re.compile("DestinationIp: (.*)")
-Sysmon_DestinationHostname_rex=re.compile("DestinationHostname: (.*)")
-Sysmon_DestinationPort_rex=re.compile("DestinationPort: (.*)")
+Sysmon_Protocol_rex=_safe_compile("Protocol: (.*)")
+Sysmon_SourceIp_rex=_safe_compile("SourceIp: (.*)")
+Sysmon_SourceHostname_rex=_safe_compile("SourceHostname: (.*)")
+Sysmon_SourcePort_rex=_safe_compile("SourcePort: (.*)")
+Sysmon_DestinationIp_rex=_safe_compile("DestinationIp: (.*)")
+Sysmon_DestinationHostname_rex=_safe_compile("DestinationHostname: (.*)")
+Sysmon_DestinationPort_rex=_safe_compile("DestinationPort: (.*)")
 #########
 #Sysmon  event ID 8
-Sysmon_StartFunction_rex=re.compile("StartFunction: (.*)")
-Sysmon_StartModule_rex=re.compile("StartModule: (.*)")
-Sysmon_TargetImage_rex=re.compile("TargetImage: (.*)")
-Sysmon_SourceImage_rex=re.compile("SourceImage: (.*)")
-Sysmon_SourceProcessId_rex=re.compile("SourceProcessId: (.*)")
-Sysmon_SourceProcessGuid_rex=re.compile("SourceProcessGuid: (.*)")
-Sysmon_TargetProcessGuid_rex=re.compile("TargetProcessGuid: (.*)")
-Sysmon_TargetProcessId_rex=re.compile("TargetProcessId: (.*)")
+Sysmon_StartFunction_rex=_safe_compile("StartFunction: (.*)")
+Sysmon_StartModule_rex=_safe_compile("StartModule: (.*)")
+Sysmon_TargetImage_rex=_safe_compile("TargetImage: (.*)")
+Sysmon_SourceImage_rex=_safe_compile("SourceImage: (.*)")
+Sysmon_SourceProcessId_rex=_safe_compile("SourceProcessId: (.*)")
+Sysmon_SourceProcessGuid_rex=_safe_compile("SourceProcessGuid: (.*)")
+Sysmon_TargetProcessGuid_rex=_safe_compile("TargetProcessGuid: (.*)")
+Sysmon_TargetProcessId_rex=_safe_compile("TargetProcessId: (.*)")
 
 
 def detect_events_security_log(file_name='deep-blue-secuity.csv',winevent=False):
