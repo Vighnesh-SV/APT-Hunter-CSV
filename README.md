@@ -6,6 +6,27 @@
 
 </p>
 
+# Enhanced APT-Hunter (B.Tech Research Project)
+
+This repository extends the original APT-Hunter with:
+
+- Windows-APT 2025 dataset support
+- DatasetLoader for Wazuh/Elasticsearch exports
+- Random Forest–based ML scoring
+- Event correlation
+- MITRE ATT&CK mapping
+- Decision Support with manual mitigation recommendations
+- Possible_APTs reporting
+- Robust handling of large Windows-APT datasets
+
+The original project and documentation are preserved below.
+
+See:
+
+- README_ML.md
+- REAL_DATASET_VALIDATION.md
+- ROBUSTNESS_VALIDATION.md
+
 # APT-Hunter
 
 APT-Hunter is Threat Hunting tool for windows event logs which made by purple team mindset to detect APT movements hidden in the sea of windows event logs to decrease the time to uncover suspicious activity . APT-Hunter use pre-defined detection rules and focus on statistics to uncover abnormalities which is very effective in compromise assessment . the output produced with timeline that can be analyzed directly from Excel , Timeline Explorer , Timesketch , etc...
