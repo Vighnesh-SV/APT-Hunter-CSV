@@ -80,3 +80,23 @@ Datasets/
 # =========================
 .coverage
 .pytest_cache/
+
+# Evaluation outputs
+eval_results/
+
+# Experiment outputs
+FullValidation/
+FullValidation2/
+ValReal/
+ValRun/
+WindowsAPT_Test/
+TestRun/
+TestRun_2/
+TestRun_ML/
+SampleRun/
+SampleRun2/
+
+# Temporary files
+temp/
+__pycache__/
+*.pyc
